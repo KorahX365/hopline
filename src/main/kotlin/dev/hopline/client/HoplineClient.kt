@@ -99,7 +99,7 @@ object HoplineClient {
         if (dev.hopline.p2p.VoiceMods.installed(dev.hopline.p2p.VoiceMod.PLASMO)) dev.hopline.voicechat.PlasmoVoiceHook.install()
         ConnectLogMask.install()
         InviteSchemes.register(HopScheme)
-        UpdateChecker.register("hopline", "Hopline", "Gnevoo/hopline", "hopline")
+        UpdateChecker.register("hopline", "StageHop", "KorahX365/hopline", "stagehop")
         HostStatusSources.register(hostStatusSource)
         BuiltinStatusSections.register()
         RouteHints.register()
@@ -172,13 +172,106 @@ object HoplineClient {
         // Stop sharing when the shared world is closed, but only once the integrated server has
         // finished stopping: stopServer() disconnects the guests (PlayerList.removeAll), and the
         // tunnel must stay open long enough to flush those last packets to them.
+        // Prewarmed sessions stay alive until their TTL expires or they are adopted/cancelled.
         val session = HoplineHost.current()
-        if (session != null && mc.singleplayerServer !== session.server && serverStopped(session.server)) {
-            HoplineHost.stop()
-            if (ownsPlayers) {
-                ownsPlayers = false
-                HoplinePlayers.deactivate()
+        if (session != null) {
+            if (session.prewarmed) {
+                if (System.currentTimeMillis() > session.prewarmExpiresAtMs) {
+                    HoplineHost.stopPrewarmed()
+                }
+            } else if (mc.singleplayerServer !== session.server && serverStopped(session.server)) {
+                HoplineHost.stop()
+                if (ownsPlayers) {
+                    ownsPlayers = false
+                    HoplinePlayers.deactivate()
+                }
             }
+        }
+    }
+
+    /**
+     * Prewarms a P2P host session before leaving the current world, returning a `hop1:...` invite
+     * code on a background thread. Calling [adoptPrewarmedHost] or [invite] on the target world
+     * reuses the same P2P session and invite code without restarting the socket or changing relays.
+     */
+    @JvmStatic
+    @JvmOverloads
+    fun prewarmHost(
+        worldName: String,
+        worldDir: java.nio.file.Path,
+        port: Int = 0,
+        keyDir: java.nio.file.Path? = null,
+        roomId: String? = null,
+        ttlMs: Long = 90_000L,
+    ): java.util.concurrent.CompletableFuture<String?> {
+        val resolvedKeyDir = keyDir ?: defaultKeyDir(Minecraft.getInstance())
+        return HoplineHost.prewarm(
+            worldName = worldName,
+            worldDir = worldDir,
+            port = port,
+            keyDir = resolvedKeyDir,
+            roomId = roomId,
+            ttlMs = ttlMs,
+        )
+    }
+
+    /**
+     * Adopts a previously prewarmed P2P host session (or starts a new one if none matches) for
+     * [server] on [port] without opening the status screen.
+     */
+    @JvmStatic
+    @JvmOverloads
+    fun adoptPrewarmedHost(
+        server: IntegratedServer,
+        port: Int = server.port,
+        worldDir: java.nio.file.Path = server.getWorldPath(LevelResource.ROOT),
+        keyDir: java.nio.file.Path? = null,
+    ): Boolean {
+        if (HoplineHooks.inviteHandledElsewhere(server)) return false
+        val resolvedKeyDir = keyDir ?: defaultKeyDir(Minecraft.getInstance())
+        val session = HoplineHost.start(
+            server = server,
+            worldName = server.worldData.levelName,
+            worldDir = worldDir,
+            port = port,
+            keyDir = resolvedKeyDir,
+        )
+        activateHostPlayers(server, worldDir, session.roomId)
+        return true
+    }
+
+    /** Cancels an unadopted prewarmed host session, if one is active. */
+    @JvmStatic
+    fun cancelPrewarmedHost() {
+        HoplineHost.stopPrewarmed()
+    }
+
+    /** Returns the current `hop1:...` invite code of the active or prewarmed host session, or null. */
+    @JvmStatic
+    fun activeInviteCode(): String? = HoplineHost.current()?.inviteCode()
+
+    private fun defaultKeyDir(mc: Minecraft): java.nio.file.Path {
+        val keyDir = mc.gameDirectory.toPath().resolve(Hopline.MOD_ID)
+        try {
+            Files.createDirectories(keyDir)
+        } catch (e: Exception) {
+            Hopline.LOG.warn("Hopline: could not create {}: {}", keyDir, e.message)
+        }
+        return keyDir
+    }
+
+    private fun activateHostPlayers(server: IntegratedServer, worldDir: java.nio.file.Path, roomId: String) {
+        if (HoplinePlayers.current() == null) {
+            val levelId = levelIdOf(server)
+            if (levelId != null) {
+                val store = LocalPlayerDataStore(worldDir.resolve("hopline"))
+                val policy = HoplinePlayers.readPolicy(store)
+                HoplinePlayers.activate(server, PlayerWorld(levelId, roomId, store, policy))
+                ownsPlayers = true
+                HoplinePlayers.seedPlayersOnline(server)
+            }
+        } else {
+            HoplinePlayers.reapplyPolicy(server)
         }
     }
 
@@ -215,12 +308,7 @@ object HoplineClient {
                 return
             }
         }
-        val keyDir = mc.gameDirectory.toPath().resolve(Hopline.MOD_ID)
-        try {
-            Files.createDirectories(keyDir)
-        } catch (e: Exception) {
-            Hopline.LOG.warn("Hopline: could not create {}: {}", keyDir, e.message)
-        }
+        val keyDir = defaultKeyDir(mc)
         val worldDir = server.getWorldPath(LevelResource.ROOT)
         val session = HoplineHost.start(
             server = server,
@@ -229,18 +317,7 @@ object HoplineClient {
             port = server.port,
             keyDir = keyDir,
         )
-        if (HoplinePlayers.current() == null) {
-            val levelId = levelIdOf(server)
-            if (levelId != null) {
-                val store = LocalPlayerDataStore(worldDir.resolve("hopline"))
-                val policy = HoplinePlayers.readPolicy(store)
-                HoplinePlayers.activate(server, PlayerWorld(levelId, session.roomId, store, policy))
-                ownsPlayers = true
-                HoplinePlayers.seedPlayersOnline(server)
-            }
-        } else {
-            HoplinePlayers.reapplyPolicy(server)
-        }
+        activateHostPlayers(server, worldDir, session.roomId)
         mc.show(HoplineStatusScreen(mc.currentScreen))
     }
 

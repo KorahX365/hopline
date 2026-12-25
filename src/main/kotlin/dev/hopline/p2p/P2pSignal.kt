@@ -34,10 +34,21 @@ data class HostOffer(
     val voice: Int? = null,
     /** Every voice mod the host serves (one datagram channel each); null from older hosts, which only have [voice]. */
     val vc: List<VoiceSpec>? = null,
+    /** Optional P2P UDP tunnels offered by the host (e.g. Art-Net 6454, Resolume 6455); null when none. */
+    val udp: List<UdpSpec>? = null,
 )
 
 /** One voice mod in a [HostOffer]: [mod] is "svc" or "plasmo", [ch] the datagram channel. */
 data class VoiceSpec(val mod: String, val port: Int, val ch: Int)
+
+/** One optional P2P UDP tunnel in a [HostOffer]: [ch] is in 2..7, [dir] is "g2h", "h2g", or "bi". */
+data class UdpSpec(
+    val id: String,
+    val port: Int,
+    val ch: Int,
+    val dir: String = "g2h",
+    val frag: Boolean = false,
+)
 
 data class ClientRequest(
     val v: Int = 1,
@@ -50,6 +61,8 @@ data class ClientRequest(
     val name: String? = null,
     /** The guest's endpoint id on the host's relay (base64), so the host can answer there; older guests omit it. */
     val rid: String? = null,
+    /** UDP tunnel channels (2..7) this guest subscribes to; null for older guests or without tunnels. */
+    val udp: List<Int>? = null,
 )
 
 data class P2pFailReport(
@@ -96,6 +109,7 @@ object P2pSignal {
         relayId: ByteArray? = null,
         voicePort: Int? = null,
         voices: List<VoiceSpec> = emptyList(),
+        udpTunnels: List<UdpSpec> = emptyList(),
     ): Transport {
         require(pubKeyRaw.size == Crypto.PUBLIC_KEY_SIZE) {
             "Host public key must be ${Crypto.PUBLIC_KEY_SIZE} bytes"
@@ -109,6 +123,7 @@ object P2pSignal {
             rid = rid,
             voice = voicePort?.takeIf { it in 1..65535 },
             vc = voices.takeIf { it.isNotEmpty() },
+            udp = udpTunnels.takeIf { it.isNotEmpty() },
         )
         return Transport(TRANSPORT_TYPE, gson.toJson(offer))
     }
@@ -137,6 +152,7 @@ object P2pSignal {
             rid = if (relayOk) parsed.rid else null,
             voice = parsed.voice?.takeIf { it in 1..65535 },
             vc = parsed.vc?.filter { it != null && !it.mod.isNullOrBlank() && it.port in 1..65535 && it.ch in 0..7 }?.takeIf { it.isNotEmpty() },
+            udp = parsed.udp?.filter { it != null && !it.id.isNullOrBlank() && it.port in 1..65535 && it.ch in 2..7 }?.takeIf { it.isNotEmpty() },
         )
     }
 
@@ -183,7 +199,8 @@ object P2pSignal {
         val tokenBytes = decodeBase64(parsed.token) ?: return null
         if (tokenBytes.size != Crypto.TOKEN_SIZE) return null
         val validCands = parsed.cands.orEmpty().filter(::isValidCandidate)
-        return parsed.copy(cands = validCands)
+        val validUdp = parsed.udp?.filter { it in 2..7 }?.distinct()?.takeIf { it.isNotEmpty() }
+        return parsed.copy(cands = validCands, udp = validUdp)
     }
 
     fun encodeFailReport(report: P2pFailReport): ByteArray =

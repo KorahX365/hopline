@@ -16,7 +16,8 @@ class P2pHost(
     /** Extra signaling through a shared folder (PermaLAN's cloud); null = relay and ntfy only. */
     private val store: SignalStore?,
     private val roomId: String,
-    private val lanPort: Int,
+    @Volatile
+    private var lanPort: Int,
     private val keyFile: Path,
     private val stunServers: List<Endpoint> = Candidates.DEFAULT_STUN_SERVERS,
     private val upnpUdp: Endpoint? = null,
@@ -54,12 +55,17 @@ class P2pHost(
     private var offerVoicePort: Int? = null
     @Volatile
     private var offerVoices: List<VoiceSpec> = emptyList()
+    @Volatile
+    private var offerUdpTunnels: List<UdpSpec> = emptyList()
 
     @Volatile
     private var engine: P2pEngine? = null
 
     @Volatile
     private var voiceBridges: List<HostVoiceBridge> = emptyList()
+    @Volatile
+    private var voiceStarted = false
+    private val voiceLock = Any()
 
     @Volatile
     private var pollThread: Thread? = null
@@ -176,21 +182,64 @@ class P2pHost(
             }
         }
 
-        val voices = VoiceMods.hostEndpoints(lanPort)
+        val currentPort = lanPort
+        val voices = if (currentPort > 0) VoiceMods.hostEndpoints(currentPort) else emptyList()
         val voicePort = voices.firstOrNull { it.mod == VoiceMod.SVC }?.port
         val voiceSpecs = voices.map { VoiceSpec(it.mod.id, it.port, it.mod.channel) }
+        val udpSpecs = dev.hopline.api.udp.HoplineUdpTunnels.all().map {
+            UdpSpec(it.id, it.port, it.channel, it.direction.wireCode, it.fragmented)
+        }
         offerPubRaw = pubRaw
         offerCandidates = candidates
         offerVoicePort = voicePort
         offerVoices = voiceSpecs
+        offerUdpTunnels = udpSpecs
         val relay = if (stopped.get()) null else startRelay(pubRaw, keyPair, candidates)
 
         Hopline.LOG.info("P2P host listening on UDP port {} with {} candidate(s)", eng.localPort, candidates.size)
         P2pDiagnostics.listening = true
+        UdpTunnelRouter.attachHost(eng)
+        if (currentPort > 0) {
+            TunnelGuests.hosting = true
+            synchronized(voiceLock) {
+                if (!voiceStarted && !stopped.get()) {
+                    voiceStarted = true
+                    voiceBridges = voices.map { HostVoiceBridge(eng, it.port, it.mod.channel) }
+                    VoiceStatus.hosting = voices
+                }
+            }
+        }
+        return P2pSignal.encodeOffer(pubRaw, candidates, relay?.relayUrl, relay?.let { relayIdentity?.endpointId }, voicePort, voiceSpecs, udpSpecs)
+    }
+
+    /**
+     * Binds or updates the local Minecraft LAN port on an already-started (e.g. prewarmed) P2P host.
+     * Safe to call multiple times; starts voice bridges once a valid port (> 0) is bound.
+     */
+    fun bindLanPort(port: Int) {
+        if (port <= 0 || stopped.get()) return
+        lanPort = port
+        engine?.bindHostLanPort(port)
         TunnelGuests.hosting = true
-        voiceBridges = voices.map { HostVoiceBridge(eng, it.port, it.mod.channel) }
-        VoiceStatus.hosting = voices
-        return P2pSignal.encodeOffer(pubRaw, candidates, relay?.relayUrl, relay?.let { relayIdentity?.endpointId }, voicePort, voiceSpecs)
+        val eng = engine ?: return
+        synchronized(voiceLock) {
+            if (voiceStarted || stopped.get()) return
+            voiceStarted = true
+        }
+        Thread({
+            if (stopped.get()) return@Thread
+            val voices = VoiceMods.hostEndpoints(port)
+            if (stopped.get()) return@Thread
+            val voicePort = voices.firstOrNull { it.mod == VoiceMod.SVC }?.port
+            val voiceSpecs = voices.map { VoiceSpec(it.mod.id, it.port, it.mod.channel) }
+            offerVoicePort = voicePort
+            offerVoices = voiceSpecs
+            voiceBridges = voices.map { HostVoiceBridge(eng, it.port, it.mod.channel) }
+            VoiceStatus.hosting = voices
+            if (voiceSpecs.isNotEmpty() || voicePort != null) {
+                publishOffer(relayClient?.relayUrl)
+            }
+        }, "Hopline-P2P-VoiceBind").apply { isDaemon = true }.start()
     }
 
     @Volatile
@@ -355,7 +404,7 @@ class P2pHost(
     private fun publishOffer(relayUrl: String?) {
         val pubRaw = offerPubRaw ?: return
         val candidates = offerCandidates ?: return
-        val offer = P2pSignal.encodeOffer(pubRaw, candidates, relayUrl, relayIdentity?.endpointId, offerVoicePort, offerVoices)
+        val offer = P2pSignal.encodeOffer(pubRaw, candidates, relayUrl, relayIdentity?.endpointId, offerVoicePort, offerVoices, offerUdpTunnels)
         onRelayChanged?.invoke(offer)
     }
 
@@ -488,6 +537,7 @@ class P2pHost(
         voiceBridges.forEach { it.close() }
         VoiceStatus.hosting = emptyList()
         voiceBridges = emptyList()
+        UdpTunnelRouter.detachHost(engine)
         engine?.close()
         engine = null
         val mapping = upnpMapping
@@ -747,6 +797,7 @@ class P2pHost(
             } else {
                 null
             },
+            subscribedUdpChannels = req.udp?.toSet() ?: emptySet(),
         )
     }
 

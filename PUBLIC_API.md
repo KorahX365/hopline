@@ -31,10 +31,23 @@ Stable API for add-on routes (another way to reach a host, e.g. an add-on mod). 
 - `dev.hopline.api.transport.HoplineVoice` — voice chat integration for add-on routes (`hostEndpoints(gamePort): List<VoiceEndpoint>` and `reportHostBridge(mod, routeType, active)` on the host, `installedLocally(mod)` and `reportGuestBridge(mod, port, active)` on the guest). Additive to API v1.
 - `dev.hopline.api.transport.VoiceEndpoint` — a voice mod endpoint on the host (`mod`: `"svc"` or `"plasmo"`, `port`). Additive to API v1.
 
+## dev.hopline.api.udp
+
+Optional P2P UDP tunnel registry for mods such as StageCraft (Art-Net on UDP 6454 and Resolume on UDP 6455). Disabled by default; registrations and guest-side loopback sockets survive world leaves and host migrations.
+
+- `dev.hopline.api.udp.UdpDirection` — traffic direction (`GUEST_TO_HOST`, `HOST_TO_GUEST`, `BIDIRECTIONAL`).
+- `dev.hopline.api.udp.UdpTunnelSpec` — tunnel definition (`id`, `port`, `channel` in `2..7`, `direction`, `fragmented`, `allowRelay`, `maxRelayBytesPerSec`, `bindGuestSocket`, `forwardHostToLocalhost`).
+- `dev.hopline.api.udp.UdpPacketListener` — in-process packet callback (`onPacket(sessionId, data)`).
+- `dev.hopline.api.udp.HoplineUdpTunnels` — tunnel registry and helpers (`ARTNET_PORT`, `RESOLUME_PORT`, `artNetSpec`, `resolumeSpec`, `register`, `enableStageCraftDefaults`, `all`, `forId`, `forChannel`, `setHostListener`, `setGuestListener`, `sendFromGuest`, `sendFromHost`).
+
 ## dev.hopline.client
 
 - `dev.hopline.client.HoplineClient.lastDisconnectReasonKey` — translation key of the reason of the last disconnect screen (for example `multiplayer.disconnect.server_shutdown`), or null.
 - `dev.hopline.client.HoplineClient.openNextTick(Runnable)` — runs the action on the client thread on a later tick, once no chat screen is open; commands typed in chat must open screens through it.
+- `dev.hopline.client.HoplineClient.prewarmHost(worldName, worldDir, port, keyDir, roomId, ttlMs)` — prewarms a P2P host session before leaving the current world and returns a `CompletableFuture<String?>` with the `hop1:...` invite code.
+- `dev.hopline.client.HoplineClient.adoptPrewarmedHost(server, port, worldDir, keyDir)` — adopts the matching prewarmed session (or starts a new one) for `server` without opening the status screen.
+- `dev.hopline.client.HoplineClient.cancelPrewarmedHost()` — cancels an unadopted prewarmed host session.
+- `dev.hopline.client.HoplineClient.activeInviteCode()` — returns the `hop1:...` invite code of the active or prewarmed host session, or null.
 - `dev.hopline.client.InviteFields` — invite codes in vanilla's server screens for every registered `InviteScheme`: masking, paste clean-up, entry naming, adding to the server list, and routing joins and pings (`revealInvites`, `maskedInvite`, `addToList`, ...).
 
 ## dev.hopline.client.settings

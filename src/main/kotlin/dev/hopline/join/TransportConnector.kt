@@ -89,8 +89,16 @@ object TransportConnector {
         val usable = allowed(transports)
         lastJoinOfferedTypes = transports.map { it.type }.toSet()
 
+        // When both the host offer and local configuration have active P2P UDP tunnels (e.g. StageCraft
+        // Art-Net/Resolume), skip direct TCP-only routes so the P2P tunnel stays alive across migrations.
+        val requireP2pForUdp = dev.hopline.api.udp.HoplineUdpTunnels.all().isNotEmpty() &&
+            usable.any { t ->
+                t.type == P2pSignal.TRANSPORT_TYPE &&
+                    P2pSignal.decodeOffer(t)?.udp?.isNotEmpty() == true
+            }
+
         // Phase 1 — direct paths probed in parallel; the first in the host's preference order wins.
-        val direct = usable.filter { it.type in DIRECT_TRANSPORT_TYPES }
+        val direct = if (requireP2pForUdp) emptyList() else usable.filter { it.type in DIRECT_TRANSPORT_TYPES }
         if (direct.isNotEmpty()) {
             onPhase(Phase.DIRECT)
             val probes = direct.map { t -> t to CompletableFuture.supplyAsync { probe(t) } }

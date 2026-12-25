@@ -16,6 +16,7 @@ import dev.hopline.api.transport.HoplineTransports
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
@@ -25,12 +26,33 @@ import java.util.concurrent.CopyOnWriteArrayList
 internal object HoplineHost {
     /** A world being shared. [server] identifies it; [transports] change as UPnP and P2P come up. */
     class Session internal constructor(
-        val server: Any,
+        server: Any,
         val worldName: String,
         val roomId: String,
-        val port: Int,
-        internal val hostTransports: HostTransports,
+        port: Int,
+        hostTransports: HostTransports?,
     ) {
+        @Volatile
+        var server: Any = server
+            internal set
+
+        @Volatile
+        var port: Int = port
+            internal set
+
+        @Volatile
+        internal var hostTransports: HostTransports? = hostTransports
+
+        @Volatile
+        var prewarmed: Boolean = false
+            internal set
+
+        @Volatile
+        internal var prewarmExpiresAtMs: Long = 0L
+
+        @Volatile
+        internal var prewarmFuture: CompletableFuture<String?>? = null
+
         @Volatile
         internal var p2pHost: P2pHost? = null
 
@@ -62,7 +84,7 @@ internal object HoplineHost {
             internal set
 
         fun transports(): List<Transport> =
-            hostTransports.current() + listOfNotNull(p2pTransport) + providerTransports()
+            (hostTransports?.current() ?: emptyList()) + listOfNotNull(p2pTransport) + providerTransports()
 
         private fun providerTransports(): List<Transport> = hosted.flatMap { (provider, host) ->
             runCatching { host.addresses() }.getOrDefault(emptyList()).take(MAX_ADDRESSES_PER_PROVIDER)
@@ -98,15 +120,103 @@ internal object HoplineHost {
     fun current(): Session? = session
 
     /**
-     * Starts sharing [server] (already open to LAN on [port]); returns the running session if it is
-     * the same world. [worldDir] keeps the room id so the world's invite stays the same next time.
+     * Prewarms a P2P host session before the target world's [IntegratedServer] starts, returning a
+     * `hop1:...` invite code that remains valid when [start] later adopts the session for the same
+     * world.
      */
-    fun start(server: Any, worldName: String, worldDir: Path, port: Int, keyDir: Path): Session {
+    fun prewarm(
+        worldName: String,
+        worldDir: Path,
+        port: Int = 0,
+        keyDir: Path,
+        roomId: String? = null,
+        ttlMs: Long = DEFAULT_PREWARM_TTL_MS,
+    ): CompletableFuture<String?> {
+        val room = roomId?.takeIf { it.isNotBlank() } ?: roomIdFor(worldDir)
+        val now = System.currentTimeMillis()
         synchronized(lock) {
-            session?.let { if (it.server === server && it.port == port) return it }
+            val existing = session
+            if (existing != null && existing.prewarmed && !existing.stopped &&
+                existing.roomId == room && now < existing.prewarmExpiresAtMs
+            ) {
+                existing.prewarmExpiresAtMs = now + ttlMs.coerceAtLeast(MIN_PREWARM_TTL_MS)
+                existing.prewarmFuture?.let { return it }
+                existing.inviteCode()?.let { return CompletableFuture.completedFuture(it) }
+            }
         }
         stop()
+        val future = CompletableFuture<String?>()
+        val s = Session(PREWARM_SERVER_TOKEN, worldName, room, port, null).apply {
+            prewarmed = true
+            prewarmExpiresAtMs = now + ttlMs.coerceAtLeast(MIN_PREWARM_TTL_MS)
+            prewarmFuture = future
+        }
+        synchronized(lock) { session = s }
+        Thread({
+            val host = P2pHost(store = null, roomId = room, lanPort = port, keyFile = keyDir.resolve("p2p-key"), useUpnp = true)
+            host.onRelayChanged = { s.p2pTransport = it }
+            host.canSwitchRelay = { !s.offerHandedOut }
+            val offer = try {
+                host.start()
+            } catch (e: Exception) {
+                Hopline.LOG.warn("Failed to prewarm P2P host: {}", e.message)
+                null
+            }
+            if (s.stopped || offer == null) {
+                host.stop()
+                s.p2pFinished = true
+                future.complete(null)
+            } else {
+                s.p2pHost = host
+                s.p2pTransport = offer
+                s.offerHandedOut = true
+                s.p2pFinished = true
+                val code = s.inviteCode()
+                future.complete(code)
+                Hopline.LOG.info("Hopline: prewarmed P2P host for '{}' (room {})", worldName, room)
+            }
+        }, "Hopline-Host-Prewarm").apply { isDaemon = true }.start()
+        return future
+    }
+
+    /** Stops the active session only if it is still in the prewarmed (unadopted) state. */
+    @JvmStatic
+    fun stopPrewarmed() {
+        val shouldStop = synchronized(lock) { session?.prewarmed == true }
+        if (shouldStop) stop()
+    }
+
+    /**
+     * Starts sharing [server] (already open to LAN on [port]); returns the running session if it is
+     * the same world, or adopts a prewarmed session for the same world without restarting P2P.
+     * [worldDir] keeps the room id so the world's invite stays the same next time.
+     */
+    fun start(server: Any, worldName: String, worldDir: Path, port: Int, keyDir: Path): Session {
         val room = roomIdFor(worldDir)
+        val adopted: Session? = synchronized(lock) {
+            val existing = session
+            if (existing != null && existing.server === server && existing.port == port) return existing
+            if (existing != null && existing.prewarmed && !existing.stopped && existing.roomId == room) {
+                existing.server = server
+                existing.port = port
+                existing.prewarmed = false
+                existing.prewarmExpiresAtMs = 0L
+                existing
+            } else {
+                null
+            }
+        }
+        if (adopted != null) {
+            adopted.p2pHost?.bindLanPort(port)
+            val transports = HostTransports(port) { }
+            adopted.hostTransports = transports
+            transports.onUpnpFinished = { adopted.upnpFinished = true }
+            transports.start()
+            startProviders(adopted)
+            Hopline.LOG.info("Hopline: adopted prewarmed P2P session for '{}' on port {}", worldName, port)
+            return adopted
+        }
+        stop()
         val transports = HostTransports(port) { }
         val s = Session(server, worldName, room, port, transports)
         synchronized(lock) { session = s }
@@ -144,11 +254,12 @@ internal object HoplineHost {
         } ?: return
         s.stopped = true
         try {
+            s.prewarmFuture?.complete(null)
             s.p2pHost?.stop()
         } catch (e: Exception) {
             Hopline.LOG.warn("Hopline: P2P host stop failed: {}", e.message)
         }
-        s.hostTransports.stop()
+        s.hostTransports?.stop()
         for ((provider, host) in s.hosted) {
             try {
                 host.close()
@@ -211,6 +322,9 @@ internal object HoplineHost {
     }
 
     const val ROOM_FILE = "hopline.json"
+    private const val DEFAULT_PREWARM_TTL_MS = 90_000L
+    private const val MIN_PREWARM_TTL_MS = 5_000L
+    private val PREWARM_SERVER_TOKEN = Any()
 
     /** Keeps invites under [dev.hopline.invite.HopInviteCodec]'s transport limit. */
     private const val MAX_ADDRESSES_PER_PROVIDER = 2

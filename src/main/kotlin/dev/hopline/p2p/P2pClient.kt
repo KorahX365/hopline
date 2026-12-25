@@ -262,6 +262,7 @@ class P2pClient(
         connectFuture = ready
 
         session.eng.start()
+        val subscribedUdp = negotiatedUdpChannels(session.host.offer)
         session.eng.addClientSession(
             sessionId = session.sessionId,
             peerName = peerName ?: session.clientId,
@@ -272,14 +273,24 @@ class P2pClient(
             onConnected = { ok -> ready.complete(ok) },
             localCandidates = session.localCandidates,
             relayPeer = session.relay?.hostId,
+            subscribedUdpChannels = subscribedUdp,
         )
         return ready
+    }
+
+    private fun negotiatedUdpChannels(offer: HostOffer): Set<Int> {
+        val offered = offer.udp.orEmpty()
+        if (offered.isEmpty()) return emptySet()
+        val local = dev.hopline.api.udp.HoplineUdpTunnels.all().map { it.channel }.toSet()
+        if (local.isEmpty()) return emptySet()
+        return offered.mapNotNull { spec -> spec.ch.takeIf { it in local } }.toSet()
     }
 
     /** Builds the join request, encrypts the cloud copy and sends the ntfy copy (cloud write comes later). */
     private fun publishJoinRequest(session: ClientSession): PendingSignal? {
         val path = P2pSignal.requestPath(roomId, session.clientId)
         signalPath = path
+        val subscribedUdp = negotiatedUdpChannels(session.host.offer).sorted().takeIf { it.isNotEmpty() }
         val req = ClientRequest(
             v = P2pSignal.VERSION,
             id = session.clientId,
@@ -290,6 +301,7 @@ class P2pClient(
             t = now(),
             name = peerName,
             rid = session.relay?.let { P2pSignal.encodeBase64(it.selfId) },
+            udp = subscribedUdp,
         )
 
         val hostPubB64 = session.host.offer.pub
@@ -480,6 +492,7 @@ class P2pClient(
         VoiceStatus.guestFailed = failed
         VoiceStatus.connectedAsGuest = true
         VoiceStatus.guestNoticePending = true
+        UdpTunnelRouter.attachClient(eng, sessionId, session.host.offer.udp.orEmpty())
         val connectedPunch = eng.punchStats(sessionId) ?: P2pPunchStats(0, 0, emptyMap())
         P2pDiagnostics.lastPunch = connectedPunch.describe()
         P2pDiagnostics.lastPunchAtMillis = System.currentTimeMillis()
@@ -545,6 +558,7 @@ class P2pClient(
         VoiceStatus.connectedAsGuest = false
         VoiceStatus.guestNoticePending = false
         voiceBridges = emptyList()
+        UdpTunnelRouter.detachClient(engine)
         engine?.close()
         engine = null
         signalPath?.let { deleteSignalQuietly(it) }

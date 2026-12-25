@@ -1,13 +1,13 @@
 modLoader = "javafml" #mandatory
 loaderVersion = "${forge_range}" #mandatory
 license = "${license}"
-issueTrackerURL = "https://github.com/Gnevoo/hopline/issues"
+issueTrackerURL = "https://github.com/KorahX365/hopline/issues"
 
 [[mods]] #mandatory
 modId = "${mod_id}" #mandatory
 version = "${version}" #mandatory
 displayName = "${mod_name}" #mandatory
-displayURL = "https://github.com/Gnevoo/hopline"
+displayURL = "https://github.com/KorahX365/hopline"
 logoFile = "assets/hopline/icon.png"
 credits = "${credits}" #optional
 authors = "${mod_author}" #optional

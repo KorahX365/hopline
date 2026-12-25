@@ -1,18 +1,19 @@
 # Per-version and per-loader properties (https://stonecutter.kikugie.dev/wiki/config/properties)
 mod.id = "hopline"
-mod.name = "Hopline"
+mod.name = "StageHop"
 mod.version = "1.2.2"
 mod.group = "dev.hopline"
-mod.author = "Gnevoo"
+mod.author = "KorahX365"
 mod.license = "MIT"
-mod.description = "Play your singleplayer world with friends in one click: no accounts, no port forwarding."
+mod.description = "StageHop (Hopline fork): P2P host prewarming for SwapCraft and Art-Net/Resolume UDP tunneling for StageCraft. Based on Hopline by Gnevoo (MIT)."
 
 deps.fabric_loader = "0.20.1"
 loomx.loom_version = "1.19-SNAPSHOT"
 
-# Store project ids (Modrinth project ToHMhDX0, CurseForge project 1890640)
-publish.modrinth = "ToHMhDX0"
-publish.curseforge = "1890640"
+# Store project ids (Modrinth project XgrbKQUF for StageHop)
+publish.modrinth = "XgrbKQUF"
+publish.curseforge = ""
+# publish.curseforge = ""
 
 ["1.12.2"]
 mod.mc_releases = ["1.12.2"]

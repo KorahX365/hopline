@@ -265,6 +265,19 @@ internal class P2pEngine {
         refreshStats()
     }
 
+    /** Host LAN port bound dynamically (supports prewarmed sessions where port is bound later). */
+    @Volatile
+    private var hostLanPort: Int = 0
+    private val hostLanPortLock = Object()
+
+    fun bindHostLanPort(port: Int) {
+        if (port <= 0) return
+        hostLanPort = port
+        synchronized(hostLanPortLock) {
+            hostLanPortLock.notifyAll()
+        }
+    }
+
     fun addHostSession(
         sessionId: Int,
         peerName: String,
@@ -275,11 +288,14 @@ internal class P2pEngine {
         lanPort: Int,
         localCandidates: List<Candidate> = emptyList(),
         relayPeer: ByteArray? = null,
+        subscribedUdpChannels: Set<Int> = emptySet(),
     ) {
+        if (lanPort > 0) bindHostLanPort(lanPort)
         val resolved = withRelay(resolveCandidates(peerCandidates), relayPeer)
         val localKinds = localCandidates.map { it.kind }.distinct()
         val tokenCopy = token.copyOf()
         val pubCopy = expectedClientPub.copyOf()
+        val udpCopy = subscribedUdpChannels.toSet()
         val punch = PunchAccumulator()
         enqueueCommand {
             if (sessions.containsKey(sessionId)) return@enqueueCommand
@@ -294,6 +310,7 @@ internal class P2pEngine {
                 expectedClientPub = pubCopy,
                 lanPort = lanPort,
                 localCandidateKinds = localKinds,
+                subscribedUdpChannels = udpCopy,
                 punch = punch,
                 createdAtMs = nowMs,
                 lastValidPacketMs = nowMs,
@@ -313,10 +330,12 @@ internal class P2pEngine {
         onConnected: (Boolean) -> Unit,
         localCandidates: List<Candidate> = emptyList(),
         relayPeer: ByteArray? = null,
+        subscribedUdpChannels: Set<Int> = emptySet(),
     ) {
         val resolved = withRelay(resolveCandidates(peerCandidates), relayPeer)
         val localKinds = localCandidates.map { it.kind }.distinct()
         val tokenCopy = token.copyOf()
+        val udpCopy = subscribedUdpChannels.toSet()
         val punch = PunchAccumulator()
         enqueueCommand {
             if (sessions.containsKey(sessionId)) {
@@ -334,6 +353,7 @@ internal class P2pEngine {
                 clientHello = clientHello,
                 onConnected = onConnected,
                 localCandidateKinds = localKinds,
+                subscribedUdpChannels = udpCopy,
                 punch = punch,
                 createdAtMs = nowMs,
                 lastValidPacketMs = nowMs,
@@ -449,6 +469,76 @@ internal class P2pEngine {
             for (i in 0 until 4) plain[i] = ((conv shr (8 * i)) and 0xFF).toByte()
             System.arraycopy(data, 0, plain, 4, data.size)
             sendUdp(session, chan.seal(plain), peer)
+        }
+    }
+
+    /**
+     * Sends an optional UDP-tunnel datagram on [channel] (`2..7`) to [sessionId], isolated from
+     * Minecraft TCP [RelayBackpressure]. On relay, drops oldest/excess frames if congested.
+     */
+    fun sendTunnelDatagram(sessionId: Int, data: ByteArray, channel: Int, allowRelay: Boolean = true) {
+        if (channel !in 2 until MAX_DATAGRAM_CHANNELS) return
+        if (data.isEmpty() || data.size > MAX_DATAGRAM_PAYLOAD) return
+        val copy = data.copyOf()
+        enqueueCommand {
+            val session = sessions[sessionId] ?: return@enqueueCommand
+            sendTunnelDatagramToSession(session, copy, channel, allowRelay)
+        }
+    }
+
+    /**
+     * Sends an optional UDP-tunnel datagram on [channel] (`2..7`) to all connected sessions that
+     * subscribed to [channel] (or all sessions if [onlySubscribed] is false).
+     */
+    fun sendTunnelDatagramToAll(
+        data: ByteArray,
+        channel: Int,
+        allowRelay: Boolean = true,
+        onlySubscribed: Boolean = true,
+    ) {
+        if (channel !in 2 until MAX_DATAGRAM_CHANNELS) return
+        if (data.isEmpty() || data.size > MAX_DATAGRAM_PAYLOAD) return
+        val copy = data.copyOf()
+        enqueueCommand {
+            for (session in sessions.values) {
+                if (!session.handshakeDone) continue
+                if (onlySubscribed && channel !in session.subscribedUdpChannels) continue
+                sendTunnelDatagramToSession(session, copy, channel, allowRelay)
+            }
+        }
+    }
+
+    private fun sendTunnelDatagramToSession(
+        session: SessionState,
+        data: ByteArray,
+        channel: Int,
+        allowRelay: Boolean,
+    ) {
+        val chan = session.secureChannel ?: return
+        val peer = session.peerAddress ?: return
+        val plain = ByteArray(4 + data.size)
+        val conv = DATAGRAM_CONV - channel
+        for (i in 0 until 4) plain[i] = ((conv shr (8 * i)) and 0xFF).toByte()
+        System.arraycopy(data, 0, plain, 4, data.size)
+        val sealed = chan.seal(plain)
+        if (isRelay(peer)) {
+            if (!allowRelay) return
+            if (session.backpressure.active || session.relayQueueBytes >= RELAY_UDP_SOFT_CAP_BYTES) return
+            while (session.relayUdpQueue.size >= RELAY_UDP_QUEUE_MAX ||
+                session.relayUdpQueueBytes + sealed.size > RELAY_UDP_QUEUE_MAX_BYTES
+            ) {
+                val dropped = session.relayUdpQueue.removeFirstOrNull() ?: break
+                session.relayUdpQueueBytes -= dropped.second.size
+            }
+            session.relayUdpQueue.addLast(peer to sealed)
+            session.relayUdpQueueBytes += sealed.size
+            flushRelay(session, System.nanoTime())
+            return
+        }
+        try {
+            val sent = this.channel.send(ByteBuffer.wrap(sealed), peer)
+            if (sent > 0) session.bytesOut += sent
+        } catch (_: Exception) {
         }
     }
 
@@ -1005,7 +1095,22 @@ internal class P2pEngine {
         val t = Thread({
             try {
                 if (connectPort != null) {
-                    socket.connect(InetSocketAddress(dev.hopline.util.Loopback.V4, connectPort), TCP_CONNECT_TIMEOUT_MS)
+                    var targetPort = if (connectPort > 0) connectPort else hostLanPort
+                    if (targetPort <= 0) {
+                        val deadline = System.currentTimeMillis() + PREWARM_PORT_WAIT_MS
+                        synchronized(hostLanPortLock) {
+                            while (hostLanPort <= 0 && !stream.socketClosed && !stream.closing && !closed.get()) {
+                                val remaining = deadline - System.currentTimeMillis()
+                                if (remaining <= 0L) break
+                                hostLanPortLock.wait(minOf(remaining, 200L))
+                            }
+                            targetPort = hostLanPort
+                        }
+                        if (targetPort <= 0) {
+                            throw IOException("Host LAN port not bound yet")
+                        }
+                    }
+                    socket.connect(InetSocketAddress(dev.hopline.util.Loopback.V4, targetPort), TCP_CONNECT_TIMEOUT_MS)
                     P2pBridgePorts.add(socket.localPort)
                     if (stream.socketClosed || stream.closing) {
                         closeQuietly(socket)
@@ -1278,7 +1383,7 @@ internal class P2pEngine {
         val rateFactor = relayRate.factor()
         relayRateFactor = rateFactor
         noteRelayFactor(rateFactor)
-        if (session.relayQueue.isEmpty() && session.relayPriority.isEmpty()) return
+        if (session.relayQueue.isEmpty() && session.relayPriority.isEmpty() && session.relayUdpQueue.isEmpty()) return
         val elapsed = (nowNs - session.relayTokensAtNs).coerceAtLeast(0L)
         session.relayTokensAtNs = nowNs
         val ratePerSec = relayPacing.bytesPerSec * rateFactor
@@ -1291,13 +1396,19 @@ internal class P2pEngine {
         }
         var sent = 0
         while (backlog + sent < RELAY_CLIENT_BACKLOG_HIGH) {
-            val queue = if (session.relayPriority.isNotEmpty()) session.relayPriority else session.relayQueue
+            val queue = when {
+                session.relayPriority.isNotEmpty() -> session.relayPriority
+                session.relayQueue.isNotEmpty() -> session.relayQueue
+                else -> session.relayUdpQueue
+            }
             val next = queue.firstOrNull() ?: break
             if (session.relayTokens < next.second.size) break
             val (target, bytes) = queue.removeFirst()
             if (queue === session.relayQueue) {
                 session.relayQueueBytes -= bytes.size
                 session.backpressure.onDrained(bytes.size.toLong())
+            } else if (queue === session.relayUdpQueue) {
+                session.relayUdpQueueBytes -= bytes.size
             }
             session.relayTokens -= bytes.size
             val peer = relayPeerByAddr[target] ?: continue
@@ -1395,6 +1506,7 @@ internal class P2pEngine {
         val token: ByteArray,
         val candidates: List<ResolvedCandidate>,
         val localCandidateKinds: List<String>,
+        val subscribedUdpChannels: Set<Int> = emptySet(),
         val punch: PunchAccumulator,
         val hostStaticPrivate: PrivateKey? = null,
         val expectedClientPub: ByteArray? = null,
@@ -1425,7 +1537,10 @@ internal class P2pEngine {
         val relayQueue = ArrayDeque<Pair<InetSocketAddress, ByteArray>>()
         /** Small packets (acknowledgements, keepalives, voice) that go ahead of bulk data. */
         val relayPriority = ArrayDeque<Pair<InetSocketAddress, ByteArray>>()
+        /** Best-effort UDP tunnel packets on relay; isolated from TCP backpressure and dropped oldest-first. */
+        val relayUdpQueue = ArrayDeque<Pair<InetSocketAddress, ByteArray>>()
         var relayQueueBytes: Int = 0
+        var relayUdpQueueBytes: Int = 0
         /** Hysteresis over the bulk queue: while active, game data waits in the TCP reader. */
         val backpressure = RelayBackpressure(RELAY_QUEUE_HIGH_WATER_BYTES, RELAY_QUEUE_LOW_WATER_BYTES)
         var relayTokens: Double = 24 * 1024.0
@@ -1523,7 +1638,7 @@ internal class P2pEngine {
         }
     }
 
-    private companion object {
+    internal companion object {
         private const val MAX_UDP_PACKET = 2048
         private const val IO_LOOP_MS = 5L
         private const val DRAIN_POLL_MS = 20L
@@ -1554,6 +1669,9 @@ internal class P2pEngine {
         private const val RELAY_QUEUE_MAX_BYTES = 256 * 1024
         private const val RELAY_QUEUE_HIGH_WATER_BYTES = 192L * 1024
         private const val RELAY_QUEUE_LOW_WATER_BYTES = 64L * 1024
+        private const val RELAY_UDP_SOFT_CAP_BYTES = 48 * 1024
+        private const val RELAY_UDP_QUEUE_MAX = 32
+        private const val RELAY_UDP_QUEUE_MAX_BYTES = 32 * 1024
         private const val RELAY_DROP_WARN_INTERVAL_MS = 10_000L
         private const val RELAY_DEAD_LINK = 60
         private const val RELAY_PRIORITY_MAX_SIZE = 320
@@ -1565,6 +1683,7 @@ internal class P2pEngine {
         private const val TCP_INBOUND_QUEUE_CAP = 256
         private const val TCP_CHUNK_SIZE = 8192
         private const val TCP_CONNECT_TIMEOUT_MS = 3_000
+        private const val PREWARM_PORT_WAIT_MS = 20_000L
         private const val MAX_TRACKED_PROBES = 128
         private val EMPTY_BYTES = ByteArray(0)
         private val OPEN_MARKER = byteArrayOf(0x01)

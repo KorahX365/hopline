@@ -10,9 +10,9 @@
     "license": "${license}",
     "icon": "assets/hopline/icon.png",
     "contact": {
-        "homepage": "https://github.com/Gnevoo/hopline",
-        "sources": "https://github.com/Gnevoo/hopline",
-        "issues": "https://github.com/Gnevoo/hopline/issues"
+        "homepage": "https://github.com/KorahX365/hopline",
+        "sources": "https://github.com/KorahX365/hopline",
+        "issues": "https://github.com/KorahX365/hopline/issues"
     },
     "environment": "client",
     "entrypoints": {
